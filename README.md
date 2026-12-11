@@ -14,7 +14,25 @@
    * 自动排除误报：原始响应本来就含这串字符的不算
    * 兼容 UTF-16 等插入空字节的编码
    * 并分析**反射上下文**：`<script>` 内 / 标签属性（引号内外）/ HTML 注释内 / 正文等，辅助人工判断能否真正执行
-4. **HaE 式命中标记**：命中时自动在 Burp 原始流量上打**青色高亮 + 备注**（`xia XSS ✔ 参数名 | 随机字符 | 上下文`），HTTP history 里可直接过滤定位。
+4. **xray 式上下文分级确认**（默认开启，配置页「监控与处理」里可关）：反射命中后自动把"存在反射"升级为"已确认可执行"：
+   * **上下文识别**：从首个回显点向前回扫，判定反射点位于 HTML 注释 / `<title>` / `<textarea>` / `<script>`（再分双引号字符串、单引号字符串、裸 JS）/ 标签属性（再分引号内外、URL 型属性如 href/src、事件属性 onclick 里的 JS 字符串）/ 正文。
+   * **逐级确认**：按上下文发送对应的分级 probe，**每一级都必须原样（区分大小写）回显**才进入下一级，任一级失配即中断（保留原反射结论）。t=随机 10 位标签名，w=随机 8 位词：
+
+     | 反射上下文 | 确认链 | 确认 payload |
+     |---|---|---|
+     | 正文 | `<t>` → `<sCrIpT>t</ScRiPt>` | `<sCrIpT>alert(1)</ScRiPt>` |
+     | 注释 | `--><t>` → `--><sCrIpT>t</ScRiPt>` | `--><sCrIpT>alert(1)</ScRiPt>` |
+     | title | `</TiTlE><t>` → `</TiTlE><sCrIpT>t</sCrIpT>` | `</TiTlE><sCrIpT>alert(1)</sCrIpT>` |
+     | textarea | 同 title，闭合 `</tExTaReA>` | 同上 |
+     | 双引号属性 | `"w="` → `">w` → `"><t>` → `"><sCrIpT>t</ScRiPt>` | `"><sCrIpT>alert(1)</ScRiPt>` |
+     | 单引号属性 | 同上，`'` 变体 | `'><sCrIpT>alert(1)</ScRiPt>` |
+     | URL 属性（href/src…） | `javascript:w` | `javascript:prompt(1)//` |
+     | script 双引号串 | `w` → `"-w-"` | `"-prompt(1)-"` |
+     | script 单引号串（含 onclick 内） | `w` → `'-w-'` | `'-prompt(1)-'` |
+     | 无引号属性 | `<t>` → `<sCrIpT>t</ScRiPt>`（注入的 `>` 提前闭合原标签，等价正文） | 同正文 |
+   * **随机大小写**：确认链里 `<script>`、`</title>`、`</textarea>` 每个字母独立随机大小写（如 `sCrIpT`/`ScRiPt`）——浏览器大小写不敏感照样执行，而服务端只要做了转义/过滤/大小写改写就会失配，末级原样回显即高置信可执行。
+   * **否决误报**：服务端对值做 HTML 转义（`<`→`&lt;`）或大小写改写时，确认链第 1 级即中断，不会误报。
+5. **HaE 式命中标记**：命中时在 Burp 原始流量上打高亮 + 备注，HTTP history 里可直接过滤定位。**青色**=仅反射命中（`xia XSS ✔ 参数名 | 随机字符 | 上下文`）；**橙色**=分级确认通过（`xia XSS 已确认 参数名 | payload`）。明细里每级确认请求单独记录（`xray 第 n/m 级通过/中断`）。
 
 ## 界面布局（参考 HaE）
 
@@ -43,7 +61,7 @@
 
 | 分组 | 配置项 |
 |---|---|
-| 监控与处理 | 启动插件（总开关）、监控 Proxy / Repeater / Scanner·Intruder·Target·Spider、测试 Cookie、排除静态资源类型、跳过二进制请求/响应、自动编码 payload、追加模式（保留原值）、允许响应缺少 Content-Type |
+| 监控与处理 | 启动插件（总开关）、监控 Proxy / Repeater / Scanner·Intruder·Target·Spider、测试 Cookie、排除静态资源类型、跳过二进制请求/响应、自动编码 payload、追加模式（保留原值）、允许响应缺少 Content-Type、xray 式上下文确认（自动验证可执行） |
 | Content-Type | 判定依据（响应/请求/任一/两者）、可解析类型列表（可改、可恢复默认） |
 | 范围过滤 | 域名白名单（支持 `*.example.com`）、域名黑名单（**默认 `edu.cn,gov.cn`**）、排除路径、资源类型列表、请求方法、端口白/黑名单、跳过参数名 |
 | 性能与操作 | 随机串长度（4-32）、单请求最多参数数、最大响应 KB、并发线程数、请求间隔 ms、保存/重载/应用线程数 |
