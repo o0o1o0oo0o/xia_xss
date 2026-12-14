@@ -2,6 +2,7 @@ package burp;
 
 import java.awt.BorderLayout;
 import java.awt.Component;
+import java.awt.EventQueue;
 import java.awt.Dimension;
 import java.awt.FlowLayout;
 import java.awt.Container;
@@ -2912,26 +2913,60 @@ public class BurpExtender extends AbstractTableModel
     }
 
     /**
-     * 用合成的 KEY_TYPED 事件逐字“输入”搜索词。
-     * 仅修改文档（setText）不会触发 Burp 的定位与命中数显示，真实按键才会；
-     * 合成按键走的是与用户输入相同的处理链路（DocumentListener / KeyListener 都会收到）。
+     * 用合成按键事件逐字“输入”搜索词。
+     * 关键：必须 postEvent 到系统事件队列，而不是直接 dispatchEvent——
+     * Burp 的命中数/定位逻辑挂在事件队列的监听上，直接派发会跳过它们
+     * （所以之前文本写进去了、但始终显示 0，手动删一位才刷新）。
      */
-    private static void applySearchText(JTextField field, String expression) {
+    private static void applySearchText(final JTextField field, final String expression) {
         if (!field.isFocusOwner()) {
             field.requestFocusInWindow();
         }
         // 先清空，避免重复点击同一行时内容不变、没有搜索事件
         field.setText("");
+        final EventQueue queue = Toolkit.getDefaultToolkit().getSystemEventQueue();
         for (int i = 0; i < expression.length(); i++) {
-            KeyEvent typed = new KeyEvent(field, KeyEvent.KEY_TYPED, System.currentTimeMillis(),
-                    0, KeyEvent.VK_UNDEFINED, expression.charAt(i));
-            field.dispatchEvent(typed);
+            char ch = expression.charAt(i);
+            int vk = charToVk(ch);
+            long when = System.currentTimeMillis();
+            queue.postEvent(new KeyEvent(field, KeyEvent.KEY_PRESSED, when, 0, vk, ch));
+            queue.postEvent(new KeyEvent(field, KeyEvent.KEY_TYPED, when, 0,
+                    KeyEvent.VK_UNDEFINED, ch));
+            queue.postEvent(new KeyEvent(field, KeyEvent.KEY_RELEASED, when, 0, vk, ch));
         }
-        // 某些实现会忽略合成事件，兜底保证搜索词确实写入
-        if (!expression.equals(field.getText())) {
-            field.setText(expression);
+        // 事件队列按序处理完后再校验；被忽略时兜底保证搜索词写入
+        SwingUtilities.invokeLater(new Runnable() {
+            @Override
+            public void run() {
+                if (!expression.equals(field.getText())) {
+                    field.setText(expression);
+                }
+                field.setCaretPosition(field.getText().length());
+            }
+        });
+    }
+
+    /** 字符转虚拟键码：搜索词是随机小写字母+数字，覆盖 a-z / 0-9 及常见符号即可 */
+    private static int charToVk(char ch) {
+        if (ch >= 'a' && ch <= 'z') {
+            return KeyEvent.VK_A + (ch - 'a');
         }
-        field.setCaretPosition(field.getText().length());
+        if (ch >= 'A' && ch <= 'Z') {
+            return KeyEvent.VK_A + (ch - 'A');
+        }
+        if (ch >= '0' && ch <= '9') {
+            return KeyEvent.VK_0 + (ch - '0');
+        }
+        switch (ch) {
+            case '-':
+                return KeyEvent.VK_MINUS;
+            case '_':
+                return KeyEvent.VK_UNDERSCORE;
+            case '.':
+                return KeyEvent.VK_PERIOD;
+            default:
+                return KeyEvent.VK_UNDEFINED;
+        }
     }
 
     /** 沿继承链查找声明方法（public/protected/private 都算） */
