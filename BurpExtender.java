@@ -115,8 +115,8 @@ public class BurpExtender extends AbstractTableModel
     private static final String DEFAULT_SKIP_EXTS =
             "js,ts,jsx,tsx,mjs,cjs,map,css,woff,woff2,ttf,eot,otf,jpg,jpeg,png,gif,ico,webp,bmp," +
             "mp3,mp4,avi,mov,wmv,pdf,zip,rar,7z,gz,tar,exe,dll,doc,docx,xls,xlsx,ppt,pptx,apk,iso,bin,swf";
-    /** 单次请求最多追加的隐藏参数个数，避免对响应里的噪声变量做爆量测试 */
-    private static final int HIDDEN_PARAM_MAX = 12;
+    /** 隐藏参数上限默认值：可在配置页「隐藏参数上限」修改，0 = 不限制 */
+    private static final int DEFAULT_HIDDEN_PARAM_MAX = 12;
     private static final String DEFAULT_PAYLOAD_TEXT =
             "# 每行一条 XSS 语句，%s 或 {RAND} 会被替换成本次探测的随机字符串\n" +
             "# {V} 代表参数原值；# 开头为注释\n" +
@@ -150,7 +150,7 @@ public class BurpExtender extends AbstractTableModel
             chkHidden;
     private JTextField txtWhitelist, txtExcludeHosts, txtAllowPorts, txtDenyPorts,
             txtMethods, txtReqTypes, txtSkipParams, txtRandomLen, txtMaxParams,
-            txtMaxRespKB, txtThreads, txtDelay, txtExcludePaths, txtSkipExts;
+            txtMaxRespKB, txtThreads, txtDelay, txtExcludePaths, txtSkipExts, txtHiddenMax;
     private JButton btnWhitelist;
     /** 白名单开关的真实状态（不再依赖按钮文字判断） */
     private boolean whitelistOn;
@@ -563,6 +563,10 @@ public class BurpExtender extends AbstractTableModel
         row = formRow(p, row, "随机串长度", txtRandomLen, null);
         txtMaxParams = formField(String.valueOf(c.maxParams), "1-200");
         row = formRow(p, row, "单请求最多参数数", txtMaxParams, null);
+        txtHiddenMax = formField(String.valueOf(c.hiddenParamMax),
+                "0 = 不限制；只限制从响应提取的隐藏参数个数（默认 12）");
+        row = formRow(p, row, "隐藏参数上限", txtHiddenMax,
+                "0 = 不限制；只限制从响应提取的隐藏参数个数（默认 12）");
         txtMaxRespKB = formField(String.valueOf(c.maxResponseKB), "响应体超出则跳过，16-8192");
         row = formRow(p, row, "最大响应 KB", txtMaxRespKB, null);
         txtThreads = formField(String.valueOf(c.threads), "点【应用线程数】后生效");
@@ -734,6 +738,8 @@ public class BurpExtender extends AbstractTableModel
                 c.keepProbe = bool(props, "custom.keep.probe", c.keepProbe);
                 c.xrayConfirm = bool(props, "xray.confirm", c.xrayConfirm);
                 c.hiddenParams = bool(props, "hidden.params", c.hiddenParams);
+                c.hiddenParamMax = clamp(intVal(props.getProperty("hidden.param.max"),
+                        c.hiddenParamMax), 0, 1000);
                 c.whitelist = str(props, "whitelist", c.whitelist);
                 c.excludeHosts = str(props, "exclude.hosts", c.excludeHosts);
                 c.allowPorts = str(props, "allow.ports", c.allowPorts);
@@ -776,6 +782,7 @@ public class BurpExtender extends AbstractTableModel
         props.setProperty("custom.keep.probe", String.valueOf(c.keepProbe));
         props.setProperty("xray.confirm", String.valueOf(c.xrayConfirm));
         props.setProperty("hidden.params", String.valueOf(c.hiddenParams));
+        props.setProperty("hidden.param.max", String.valueOf(c.hiddenParamMax));
         props.setProperty("whitelist", c.whitelist);
         props.setProperty("exclude.hosts", c.excludeHosts);
         props.setProperty("allow.ports", c.allowPorts);
@@ -850,6 +857,7 @@ public class BurpExtender extends AbstractTableModel
         to.keepProbe = from.keepProbe;
         to.xrayConfirm = from.xrayConfirm;
         to.hiddenParams = from.hiddenParams;
+        to.hiddenParamMax = from.hiddenParamMax;
         to.whitelist = from.whitelist;
         to.excludeHosts = from.excludeHosts;
         to.allowPorts = from.allowPorts;
@@ -959,6 +967,7 @@ public class BurpExtender extends AbstractTableModel
         c.ctMode = cmbMode.getSelectedIndex();
         c.randomLen = clamp(intVal(txt(txtRandomLen), 10), 4, 32);
         c.maxParams = clamp(intVal(txt(txtMaxParams), 30), 1, 200);
+        c.hiddenParamMax = clamp(intVal(txt(txtHiddenMax), DEFAULT_HIDDEN_PARAM_MAX), 0, 1000);
         c.maxResponseKB = clamp(intVal(txt(txtMaxRespKB), 512), 16, 8192);
         c.threads = clamp(intVal(txt(txtThreads), 4), 1, 16);
         c.delayMs = clamp(intVal(txt(txtDelay), 0), 0, 5000);
@@ -1005,6 +1014,7 @@ public class BurpExtender extends AbstractTableModel
             cmbMode.setSelectedIndex(clamp(c.ctMode, 0, 3));
             txtRandomLen.setText(String.valueOf(c.randomLen));
             txtMaxParams.setText(String.valueOf(c.maxParams));
+            txtHiddenMax.setText(String.valueOf(c.hiddenParamMax));
             txtMaxRespKB.setText(String.valueOf(c.maxResponseKB));
             txtThreads.setText(String.valueOf(c.threads));
             txtDelay.setText(String.valueOf(c.delayMs));
@@ -1248,9 +1258,10 @@ public class BurpExtender extends AbstractTableModel
         // ---- 隐藏参数：从可执行响应（html/script 等）里提取，追加到 URL/body 后再测试 ----
         Set<String> hiddenNames = new TreeSet<String>();
         if (c.hiddenParams && matchesAny(respType, DEFAULT_TYPES)) {
-            for (String name : extractHiddenParamNames(origResp, bodyOffset, existingNames, c.skipParams)) {
+            for (String name : extractHiddenParamNames(origResp, bodyOffset, existingNames,
+                    c.skipParams, c.hiddenParamMax)) {
                 hiddenNames.add(name);
-                if (hiddenNames.size() >= HIDDEN_PARAM_MAX) {
+                if (c.hiddenParamMax > 0 && hiddenNames.size() >= c.hiddenParamMax) {
                     break;
                 }
             }
@@ -1267,6 +1278,7 @@ public class BurpExtender extends AbstractTableModel
 
         List<Target> targets = new ArrayList<Target>();
         TreeSet<String> signatures = new TreeSet<String>();
+        int originalCount = 0;
         for (IParameter p : all) {
             byte type = p.getType();
             if (!typeAllowed(type, c)) {
@@ -1281,6 +1293,13 @@ public class BurpExtender extends AbstractTableModel
             if (!hidden && !originalKeys.contains(name + ":" + type)) {
                 continue;
             }
+            // 「单请求最多参数数」只约束原有参数；隐藏参数由「隐藏参数上限」单独控制
+            if (!hidden) {
+                if (originalCount >= c.maxParams) {
+                    continue;
+                }
+                originalCount++;
+            }
             // 参数值偏移必须可用来做精确替换
             int s = p.getValueStart();
             int e = p.getValueEnd();
@@ -1289,9 +1308,6 @@ public class BurpExtender extends AbstractTableModel
             }
             targets.add(new Target(p, hidden));
             signatures.add(name + ":" + type);
-            if (targets.size() >= c.maxParams) {
-                break;
-            }
         }
         if (targets.isEmpty()) {
             stdout.println("无可用参数(url/body/json/cookie)，跳过：" + urlText);
@@ -1511,7 +1527,8 @@ public class BurpExtender extends AbstractTableModel
      * 过滤掉请求里已有的同名参数、跳过参数名（token/csrf 等）和非法标识符。
      */
     private List<String> extractHiddenParamNames(byte[] resp, int bodyOffset,
-                                                 Set<String> existingNames, String skipParams) {
+                                                 Set<String> existingNames, String skipParams,
+                                                 int max) {
         List<String> out = new ArrayList<String>();
         if (bodyOffset < 0 || bodyOffset >= resp.length) {
             return out;
@@ -1520,7 +1537,7 @@ public class BurpExtender extends AbstractTableModel
                 StandardCharsets.ISO_8859_1);
         Set<String> picked = new TreeSet<String>();
         Matcher mi = HIDDEN_INPUT_TAG.matcher(body);
-        while (mi.find() && picked.size() < HIDDEN_PARAM_MAX) {
+        while (mi.find() && (max <= 0 || picked.size() < max)) {
             String tag = mi.group();
             String type = attrValue(tag, "type");
             if (type == null || !"hidden".equalsIgnoreCase(type.trim())) {
@@ -1529,7 +1546,7 @@ public class BurpExtender extends AbstractTableModel
             addHiddenName(picked, attrValue(tag, "name"), existingNames, skipParams);
         }
         Matcher mv = HIDDEN_JS_VAR.matcher(body);
-        while (mv.find() && picked.size() < HIDDEN_PARAM_MAX) {
+        while (mv.find() && (max <= 0 || picked.size() < max)) {
             addHiddenName(picked, mv.group(1), existingNames, skipParams);
         }
         out.addAll(picked);
@@ -3086,6 +3103,8 @@ public class BurpExtender extends AbstractTableModel
         boolean xrayConfirm = true;
         /** 从 HTML/JS 响应里提取隐藏参数，追加到 URL/body 后一并用随机串测试 */
         boolean hiddenParams = true;
+        /** 单次请求最多追加的隐藏参数个数，0 = 不限制 */
+        int hiddenParamMax = DEFAULT_HIDDEN_PARAM_MAX;
         String whitelist = "";
         /** 默认排除教育、政府等敏感单位域名，避免误测 */
         String excludeHosts = "edu.cn,gov.cn";
