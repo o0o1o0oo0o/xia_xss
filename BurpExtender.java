@@ -142,6 +142,10 @@ public class BurpExtender extends AbstractTableModel
     private Component uiRoot;
     private IMessageEditor requestViewer;
     private IMessageEditor responseViewer;
+    /** Montoya 编辑器（HttpRequestEditor / HttpResponseEditor），可用时替代旧版 IMessageEditor */
+    private Object mReqEditor;
+    private Object mRespEditor;
+    private boolean montoyaEditors;
     private IHttpRequestResponse currentlyDisplayedItem;
     private MainTable logTable;
     private DetailTable detailTable;
@@ -238,14 +242,31 @@ public class BurpExtender extends AbstractTableModel
         guardDivider(tables, 0.5);
 
         //下半：请求 / 响应包并排同时显示
-        requestViewer = callbacks.createMessageEditor(BurpExtender.this, false);
-        responseViewer = callbacks.createMessageEditor(BurpExtender.this, false);
+        // 优先用 Montoya 编辑器（与 HaE 一致，自带 setSearchExpression 原生定位）；
+        // 取不到 Montoya API 时退回旧版 IMessageEditor
+        initMontoyaEditors();
+        Component reqComp;
+        Component respComp;
+        if (montoyaEditors) {
+            reqComp = (Component) invokeNoThrow(mReqEditor, "uiComponent");
+            respComp = (Component) invokeNoThrow(mRespEditor, "uiComponent");
+        } else {
+            reqComp = null;
+            respComp = null;
+        }
+        if (reqComp == null || respComp == null) {
+            montoyaEditors = false;
+            requestViewer = callbacks.createMessageEditor(BurpExtender.this, false);
+            responseViewer = callbacks.createMessageEditor(BurpExtender.this, false);
+            reqComp = requestViewer.getComponent();
+            respComp = responseViewer.getComponent();
+        }
         JPanel reqPanel = new JPanel(new BorderLayout());
         reqPanel.setBorder(BorderFactory.createTitledBorder("请求包"));
-        reqPanel.add(requestViewer.getComponent(), BorderLayout.CENTER);
+        reqPanel.add(reqComp, BorderLayout.CENTER);
         JPanel respPanel = new JPanel(new BorderLayout());
         respPanel.setBorder(BorderFactory.createTitledBorder("响应包"));
-        respPanel.add(responseViewer.getComponent(), BorderLayout.CENTER);
+        respPanel.add(respComp, BorderLayout.CENTER);
         JSplitPane viewers = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT);
         viewers.setLeftComponent(reqPanel);
         viewers.setRightComponent(respPanel);
@@ -2822,8 +2843,8 @@ public class BurpExtender extends AbstractTableModel
                 selectedRow = row;
                 rebuildShown();
                 detailModel.fireTableDataChanged();
-                requestViewer.setMessage(e.rr.getRequest(), true);
-                responseViewer.setMessage(e.rr.getResponse(), false);
+                showMessage(true, e.rr.getRequest(), e.rr.getHttpService());
+                showMessage(false, e.rr.getResponse(), null);
                 currentlyDisplayedItem = e.rr;
                 //点击即复制URL：HTTP history 中 Ctrl+F 粘贴可快速定位原始请求
                 copyToClipboard(e.url);
@@ -2842,12 +2863,12 @@ public class BurpExtender extends AbstractTableModel
             if (row >= 0 && row < shown.size()) {
                 ProbeEntry e = shown.get(row);
                 if (e.rr != null) {
-                    requestViewer.setMessage(e.rr.getRequest(), true);
-                    responseViewer.setMessage(e.rr.getResponse(), false);
+                    showMessage(true, e.rr.getRequest(), e.rr.getHttpService());
+                    showMessage(false, e.rr.getResponse(), null);
                     currentlyDisplayedItem = e.rr;
                     // 随机字符自动填入下方请求/响应包自带的搜索框，直接高亮定位
-                    setEditorSearch(requestViewer, e.token);
-                    setEditorSearch(responseViewer, e.token);
+                    setViewerSearch(true, e.token);
+                    setViewerSearch(false, e.token);
                 }
                 //点击即复制随机字符：需要跨到 HTTP history 搜索时可直接粘贴
                 copyToClipboard(e.token);
@@ -2857,7 +2878,128 @@ public class BurpExtender extends AbstractTableModel
     }
 
     //
-    // 复制到剪贴板 + 右键复制菜单（Burp API 不暴露搜索栏，用复制粘贴定位）
+    // Montoya 编辑器：与 HaE 相同的原生定位方案
+    //
+
+    /**
+     * 从旧版 callbacks 对象里反射取出 MontoyaApi（Burp 内部回调实现持有该字段），
+     * 用 userInterface().createHttpRequestEditor / createHttpResponseEditor 创建
+     * 与 HaE 一致的编辑器，从而可以直接 setSearchExpression 完成定位与命中数显示。
+     * 任何一步失败都静默回退旧版编辑器。
+     */
+    private void initMontoyaEditors() {
+        try {
+            Object api = null;
+            for (Class<?> k = callbacks.getClass(); k != null && k != Object.class; k = k.getSuperclass()) {
+                for (java.lang.reflect.Field f : k.getDeclaredFields()) {
+                    if (f.getType().getName().equals("burp.api.montoya.MontoyaApi")) {
+                        f.setAccessible(true);
+                        api = f.get(callbacks);
+                        break;
+                    }
+                }
+                if (api != null) {
+                    break;
+                }
+            }
+            if (api == null) {
+                stdout.println("未找到 Montoya API，使用旧版编辑器");
+                return;
+            }
+            Object ui = invokeNoThrow(api, "userInterface");
+            if (ui == null) {
+                return;
+            }
+            mReqEditor = createMontoyaEditor(ui, "createHttpRequestEditor");
+            mRespEditor = createMontoyaEditor(ui, "createHttpResponseEditor");
+            montoyaEditors = mReqEditor != null && mRespEditor != null;
+        } catch (Throwable t) {
+            montoyaEditors = false;
+            stdout.println("初始化 Montoya 编辑器失败，回退旧版编辑器：" + t);
+        }
+    }
+
+    private static Object createMontoyaEditor(Object ui, String method) throws Exception {
+        Class<?> optsCls = Class.forName("burp.api.montoya.ui.editor.EditorOptions");
+        Object emptyOpts = java.lang.reflect.Array.newInstance(optsCls, 0);
+        Method m = ui.getClass().getMethod(method, emptyOpts.getClass());
+        return m.invoke(ui, emptyOpts);
+    }
+
+    /** 在编辑器里显示请求/响应（Montoya 优先，回退 IMessageEditor） */
+    private void showMessage(boolean isRequest, byte[] data, IHttpService service) {
+        if (montoyaEditors && data != null) {
+            try {
+                Object editor = isRequest ? mReqEditor : mRespEditor;
+                Object msg = buildMontoyaMessage(isRequest, data, service);
+                if (msg != null) {
+                    // 按 Montoya 接口类型查找 setRequest/setResponse（实现类是混淆名）
+                    Class<?> iface = Class.forName(isRequest
+                            ? "burp.api.montoya.http.message.requests.HttpRequest"
+                            : "burp.api.montoya.http.message.responses.HttpResponse");
+                    editor.getClass().getMethod(isRequest ? "setRequest" : "setResponse", iface)
+                            .invoke(editor, msg);
+                    return;
+                }
+            } catch (Throwable t) {
+                // 单次失败不改变模式，后续消息继续尝试
+            }
+        }
+        if (isRequest) {
+            if (requestViewer != null) {
+                requestViewer.setMessage(data, true);
+            }
+        } else if (responseViewer != null) {
+            responseViewer.setMessage(data, false);
+        }
+    }
+
+    private static Object buildMontoyaMessage(boolean isRequest, byte[] data, IHttpService service)
+            throws Exception {
+        Class<?> baCls = Class.forName("burp.api.montoya.core.ByteArray");
+        Object ba = baCls.getMethod("byteArray", byte[].class).invoke(null, (Object) data);
+        if (!isRequest) {
+            Class<?> respCls = Class.forName("burp.api.montoya.http.message.responses.HttpResponse");
+            return respCls.getMethod("httpResponse", baCls).invoke(null, ba);
+        }
+        Class<?> reqCls = Class.forName("burp.api.montoya.http.message.requests.HttpRequest");
+        if (service == null) {
+            return reqCls.getMethod("httpRequest", baCls).invoke(null, ba);
+        }
+        Class<?> hsCls = Class.forName("burp.api.montoya.http.HttpService");
+        boolean secure = "https".equalsIgnoreCase(service.getProtocol());
+        Object hs = hsCls.getMethod("httpService", String.class, int.class, boolean.class)
+                .invoke(null, service.getHost(), service.getPort(), secure);
+        return reqCls.getMethod("httpRequest", hsCls, baCls).invoke(null, hs, ba);
+    }
+
+    /** 设置搜索词：Montoya 走原生 setSearchExpression（HaE 同款），否则回退组件树方案 */
+    private void setViewerSearch(boolean isRequest, String expression) {
+        if (montoyaEditors) {
+            Object editor = isRequest ? mReqEditor : mRespEditor;
+            if (editor != null) {
+                try {
+                    editor.getClass().getMethod("setSearchExpression", String.class)
+                            .invoke(editor, expression);
+                    return;
+                } catch (Throwable t) {
+                    // 回退旧方案
+                }
+            }
+        }
+        setEditorSearch(isRequest ? requestViewer : responseViewer, expression);
+    }
+
+    private static Object invokeNoThrow(Object target, String method) {
+        try {
+            return target.getClass().getMethod(method).invoke(target);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    //
+    // 旧版 IMessageEditor 的搜索定位回退方案（组件树查找搜索框）
     //
 
     /**
