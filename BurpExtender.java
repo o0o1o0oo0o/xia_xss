@@ -32,6 +32,7 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Properties;
@@ -1257,7 +1258,7 @@ public class BurpExtender extends AbstractTableModel
 
         // ---- 隐藏参数：从可执行响应（html/script 等）里提取，追加到 URL/body 后再测试 ----
         Set<String> hiddenNames = new TreeSet<String>();
-        if (c.hiddenParams && matchesAny(respType, DEFAULT_TYPES)) {
+        if (c.hiddenParams && (matchesAny(respType, DEFAULT_TYPES) || respType.contains("json"))) {
             for (String name : extractHiddenParamNames(origResp, bodyOffset, existingNames,
                     c.skipParams, c.hiddenParamMax)) {
                 hiddenNames.add(name);
@@ -1517,13 +1518,30 @@ public class BurpExtender extends AbstractTableModel
     // ------------------------------------------------------------------
 
     private static final Pattern HIDDEN_INPUT_TAG = Pattern.compile("(?is)<input\\b[^>]*>");
+    private static final Pattern HIDDEN_FORM_CTRL =
+            Pattern.compile("(?is)<(?:input|select|textarea|button)\\b[^>]*>");
+    private static final Pattern HIDDEN_META_TAG = Pattern.compile("(?is)<meta\\b[^>]*>");
+    /** JS 声明：var/let/const name = value（也接受无初始化） */
     private static final Pattern HIDDEN_JS_VAR =
-            Pattern.compile("(?m)\\b(?:var|let|const)\\s+([A-Za-z_$][A-Za-z0-9_$]*)\\s*=");
+            Pattern.compile("(?m)\\b(?:var|let|const)\\s+([A-Za-z_$][A-Za-z0-9_$]*)\\s*(?:=|;)");
+    /** window.name = / window["name"] = */
+    private static final Pattern HIDDEN_JS_WINDOW =
+            Pattern.compile("\\bwindow(?:\\s*\\.\\s*([A-Za-z_$][A-Za-z0-9_$]*)|\\s*\\[\\s*[\"']([A-Za-z_$][A-Za-z0-9_$]*)[\"']\\s*\\])\\s*=");
+    /** 响应里出现的 URL query 键：?a=1&b=2（链接 / fetch / XMLHttpRequest 等） */
+    private static final Pattern HIDDEN_QUERY_KEY =
+            Pattern.compile("(?:[?&]|&amp;)([A-Za-z_$][A-Za-z0-9_$.-]{0,63})=");
+    /** JSON / 脚本里的对象键："key": value */
+    private static final Pattern HIDDEN_JSON_KEY =
+            Pattern.compile("\"([A-Za-z_$][A-Za-z0-9_$.-]{0,63})\"\\s*:");
 
     /**
-     * 从响应体提取隐藏参数名：
+     * 从响应体提取隐藏参数名，按可信度从高到低依次提取（上限内优先保留靠前的规则）：
      *   1. &lt;input type="hidden" name="..."&gt;
-     *   2. JS 里的 var / let / const 声明
+     *   2. 其它表单控件（input/select/textarea/button）的 name
+     *   3. &lt;meta name="..."&gt;
+     *   4. JS 变量：var/let/const 声明、window.xxx / window["xxx"] 赋值
+     *   5. 响应里出现的 URL query 键（链接、fetch/axios 地址等）
+     *   6. JSON / 脚本对象的键名
      * 过滤掉请求里已有的同名参数、跳过参数名（token/csrf 等）和非法标识符。
      */
     private List<String> extractHiddenParamNames(byte[] resp, int bodyOffset,
@@ -1535,22 +1553,54 @@ public class BurpExtender extends AbstractTableModel
         }
         String body = new String(resp, bodyOffset, resp.length - bodyOffset,
                 StandardCharsets.ISO_8859_1);
-        Set<String> picked = new TreeSet<String>();
+        Set<String> picked = new LinkedHashSet<String>();
+
+        // 1. 隐藏 input（最强信号）
         Matcher mi = HIDDEN_INPUT_TAG.matcher(body);
-        while (mi.find() && (max <= 0 || picked.size() < max)) {
+        while (mi.find() && !atCap(picked, max)) {
             String tag = mi.group();
             String type = attrValue(tag, "type");
-            if (type == null || !"hidden".equalsIgnoreCase(type.trim())) {
-                continue;
+            if (type != null && "hidden".equalsIgnoreCase(type.trim())) {
+                addHiddenName(picked, attrValue(tag, "name"), existingNames, skipParams);
             }
-            addHiddenName(picked, attrValue(tag, "name"), existingNames, skipParams);
         }
+        // 2. 其它表单控件
+        Matcher mf = HIDDEN_FORM_CTRL.matcher(body);
+        while (mf.find() && !atCap(picked, max)) {
+            addHiddenName(picked, attrValue(mf.group(), "name"), existingNames, skipParams);
+        }
+        // 3. meta name
+        Matcher mm = HIDDEN_META_TAG.matcher(body);
+        while (mm.find() && !atCap(picked, max)) {
+            addHiddenName(picked, attrValue(mm.group(), "name"), existingNames, skipParams);
+        }
+        // 4. JS 变量 / window 赋值
         Matcher mv = HIDDEN_JS_VAR.matcher(body);
-        while (mv.find() && (max <= 0 || picked.size() < max)) {
+        while (mv.find() && !atCap(picked, max)) {
             addHiddenName(picked, mv.group(1), existingNames, skipParams);
         }
+        Matcher mw = HIDDEN_JS_WINDOW.matcher(body);
+        while (mw.find() && !atCap(picked, max)) {
+            addHiddenName(picked, mw.group(1) != null ? mw.group(1) : mw.group(2),
+                    existingNames, skipParams);
+        }
+        // 5. URL query 键
+        Matcher mq = HIDDEN_QUERY_KEY.matcher(body);
+        while (mq.find() && !atCap(picked, max)) {
+            addHiddenName(picked, mq.group(1), existingNames, skipParams);
+        }
+        // 6. JSON / 脚本对象键
+        Matcher mj = HIDDEN_JSON_KEY.matcher(body);
+        while (mj.find() && !atCap(picked, max)) {
+            addHiddenName(picked, mj.group(1), existingNames, skipParams);
+        }
+
         out.addAll(picked);
         return out;
+    }
+
+    private static boolean atCap(Set<String> picked, int max) {
+        return max > 0 && picked.size() >= max;
     }
 
     private static void addHiddenName(Set<String> out, String raw,
