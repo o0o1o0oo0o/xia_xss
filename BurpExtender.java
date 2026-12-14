@@ -2572,22 +2572,82 @@ public class BurpExtender extends AbstractTableModel
             return;
         }
         try {
-            Method m = editor.getClass().getMethod("setSearchExpression", String.class);
-            m.setAccessible(true);
-            m.invoke(editor, expression);
-            return;
+            // 新版 Burp 的编辑器实现可能带原生搜索 API（可能是 private/非公开），
+            // 沿继承链找声明方法，命中则直接交给原生实现定位
+            Object target = editor;
+            Method m = findDeclaredMethod(editor.getClass(), "setSearchExpression", String.class);
+            if (m == null) {
+                target = editor.getComponent();
+                m = findDeclaredMethod(target.getClass(), "setSearchExpression", String.class);
+            }
+            if (m != null) {
+                m.setAccessible(true);
+                m.invoke(target, expression);
+                return;
+            }
         } catch (Throwable ignore) {
             // 内部实现无该方法，走组件树查找
         }
         try {
-            JTextField field = findSearchField(editor.getComponent());
-            if (field != null) {
-                // setText 会触发编辑器搜索框的文档监听，命中处随之高亮
-                field.setText(expression);
+            final JTextField field = findSearchField(editor.getComponent());
+            if (field == null) {
+                return;
             }
+            // Burp 的搜索框只有拿到焦点、并且收到“像用户输入”的文档变化时才真正跳转到命中处。
+            // 直接 setText 不会滚动定位（实测删掉一个字符后才生效），所以：
+            //   1) 先让搜索框获得焦点；
+            //   2) 等焦点事件处理完再清空+写入（remove/insert 两次事件，模拟用户编辑）；
+            //   3) 手动触发 ActionListener（等价于回车），让编辑器滚动到首个命中并高亮。
+            field.requestFocusInWindow();
+            SwingUtilities.invokeLater(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        applySearchText(field, expression);
+                    } catch (Throwable ignore) {
+                        // 组件树结构变化时忽略，剪贴板兜底仍可用
+                    }
+                }
+            });
         } catch (Throwable ignore) {
             // 组件树结构变化时忽略，剪贴板兜底仍可用
         }
+    }
+
+    /** 以“用户编辑”的方式写入搜索词：清空 → 写入 → 回车动作，触发 Burp 的定位/高亮 */
+    private static void applySearchText(JTextField field, String expression) {
+        if (!field.isFocusOwner()) {
+            field.requestFocusInWindow();
+        }
+        if (!expression.equals(field.getText())) {
+            field.setText("");              // remove 事件：先让旧高亮失效
+            field.setText(expression);      // insert 事件：触发搜索并高亮命中
+        } else {
+            // 表达式相同也需要重新定位：删掉最后一位再补回，制造一次文档变化
+            String t = field.getText();
+            if (t.length() > 0) {
+                field.setText(t.substring(0, t.length() - 1));
+                field.setText(t);
+            }
+        }
+        field.setCaretPosition(field.getText().length());   // 光标放到输入末尾
+        // 等价回车：Burp 搜索框的 ActionListener 会跳到首个命中并滚动到可见位置
+        ActionEvent evt = new ActionEvent(field, ActionEvent.ACTION_PERFORMED, "search");
+        for (ActionListener al : field.getActionListeners()) {
+            al.actionPerformed(evt);
+        }
+    }
+
+    /** 沿继承链查找声明方法（public/protected/private 都算） */
+    private static Method findDeclaredMethod(Class<?> cls, String name, Class<?>... params) {
+        for (Class<?> k = cls; k != null && k != Object.class; k = k.getSuperclass()) {
+            try {
+                return k.getDeclaredMethod(name, params);
+            } catch (NoSuchMethodException ignored) {
+                // 继续向父类找
+            }
+        }
+        return null;
     }
 
     /** 在消息编辑器的组件树里找搜索框：名字/提示含 search 的优先，否则取遍历到最后一个 JTextField */
