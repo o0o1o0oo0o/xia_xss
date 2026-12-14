@@ -17,6 +17,7 @@ import java.awt.event.ComponentAdapter;
 import java.awt.event.ComponentEvent;
 import java.awt.event.ItemEvent;
 import java.awt.event.ItemListener;
+import java.awt.event.KeyEvent;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
@@ -2891,11 +2892,9 @@ public class BurpExtender extends AbstractTableModel
             if (field == null) {
                 return;
             }
-            // Burp 的搜索框只有拿到焦点、并且收到“像用户输入”的文档变化时才真正跳转到命中处。
-            // 直接 setText 不会滚动定位（实测删掉一个字符后才生效），所以：
-            //   1) 先让搜索框获得焦点；
-            //   2) 等焦点事件处理完再清空+写入（remove/insert 两次事件，模拟用户编辑）；
-            //   3) 手动触发 ActionListener（等价于回车），让编辑器滚动到首个命中并高亮。
+            // 实测：直接 setText 只会改文本，Burp 不会滚动定位/显示命中数；
+            // 只有“真实的键盘输入事件”才会触发它的搜索。因此这里改为
+            // 向搜索框逐个派发 KEY_TYPED 事件，模拟用户逐字输入。
             field.requestFocusInWindow();
             SwingUtilities.invokeLater(new Runnable() {
                 @Override
@@ -2912,28 +2911,27 @@ public class BurpExtender extends AbstractTableModel
         }
     }
 
-    /** 以“用户编辑”的方式写入搜索词：清空 → 写入 → 回车动作，触发 Burp 的定位/高亮 */
+    /**
+     * 用合成的 KEY_TYPED 事件逐字“输入”搜索词。
+     * 仅修改文档（setText）不会触发 Burp 的定位与命中数显示，真实按键才会；
+     * 合成按键走的是与用户输入相同的处理链路（DocumentListener / KeyListener 都会收到）。
+     */
     private static void applySearchText(JTextField field, String expression) {
         if (!field.isFocusOwner()) {
             field.requestFocusInWindow();
         }
+        // 先清空，避免重复点击同一行时内容不变、没有搜索事件
+        field.setText("");
+        for (int i = 0; i < expression.length(); i++) {
+            KeyEvent typed = new KeyEvent(field, KeyEvent.KEY_TYPED, System.currentTimeMillis(),
+                    0, KeyEvent.VK_UNDEFINED, expression.charAt(i));
+            field.dispatchEvent(typed);
+        }
+        // 某些实现会忽略合成事件，兜底保证搜索词确实写入
         if (!expression.equals(field.getText())) {
-            field.setText("");              // remove 事件：先让旧高亮失效
-            field.setText(expression);      // insert 事件：触发搜索并高亮命中
-        } else {
-            // 表达式相同也需要重新定位：删掉最后一位再补回，制造一次文档变化
-            String t = field.getText();
-            if (t.length() > 0) {
-                field.setText(t.substring(0, t.length() - 1));
-                field.setText(t);
-            }
+            field.setText(expression);
         }
-        field.setCaretPosition(field.getText().length());   // 光标放到输入末尾
-        // 等价回车：Burp 搜索框的 ActionListener 会跳到首个命中并滚动到可见位置
-        ActionEvent evt = new ActionEvent(field, ActionEvent.ACTION_PERFORMED, "search");
-        for (ActionListener al : field.getActionListeners()) {
-            al.actionPerformed(evt);
-        }
+        field.setCaretPosition(field.getText().length());
     }
 
     /** 沿继承链查找声明方法（public/protected/private 都算） */
