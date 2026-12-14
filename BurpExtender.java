@@ -181,6 +181,8 @@ public class BurpExtender extends AbstractTableModel
     private final List<ProbeEntry> probes = new CopyOnWriteArrayList<ProbeEntry>();
     /** 明细表当前展示的探测记录，只在 EDT 访问 */
     private final List<ProbeEntry> shown = new ArrayList<ProbeEntry>();
+    /** 上次已展示的明细行，避免 JTable 多次触发 changeSelection 导致搜索词重复输入 */
+    private ProbeEntry lastShownProbe;
     /** 去重：MD5(不带参数的 URL + 参数名/位置 + 方法)，并发安全 */
     private final Set<String> seen = ConcurrentHashMap.newKeySet();
     private final AtomicInteger seq = new AtomicInteger(1);
@@ -1085,6 +1087,7 @@ public class BurpExtender extends AbstractTableModel
         log.clear();
         probes.clear();
         shown.clear();
+        lastShownProbe = null;
         seen.clear();
         seq.set(1);
         selectedMd5 = null;
@@ -2862,16 +2865,22 @@ public class BurpExtender extends AbstractTableModel
         public void changeSelection(int row, int col, boolean toggle, boolean extend) {
             if (row >= 0 && row < shown.size()) {
                 ProbeEntry e = shown.get(row);
-                if (e.rr != null) {
-                    showMessage(true, e.rr.getRequest(), e.rr.getHttpService());
-                    showMessage(false, e.rr.getResponse(), null);
-                    currentlyDisplayedItem = e.rr;
-                    // 随机字符自动填入下方请求/响应包自带的搜索框，直接高亮定位
-                    setViewerSearch(true, e.token);
-                    setViewerSearch(false, e.token);
+                // JTable 在一次点击里会多次调用 changeSelection（按下/拖动/释放），
+                // 若每回都 setSearchExpression，Montoya 搜索框里会重复输入。
+                // 同一个明细行只处理一次。
+                if (e != lastShownProbe) {
+                    lastShownProbe = e;
+                    if (e.rr != null) {
+                        showMessage(true, e.rr.getRequest(), e.rr.getHttpService());
+                        showMessage(false, e.rr.getResponse(), null);
+                        currentlyDisplayedItem = e.rr;
+                        // 随机字符自动填入下方请求/响应包自带的搜索框，直接高亮定位
+                        setViewerSearch(true, e.token);
+                        setViewerSearch(false, e.token);
+                    }
+                    //点击即复制随机字符：需要跨到 HTTP history 搜索时可直接粘贴
+                    copyToClipboard(e.token);
                 }
-                //点击即复制随机字符：需要跨到 HTTP history 搜索时可直接粘贴
-                copyToClipboard(e.token);
             }
             super.changeSelection(row, col, toggle, extend);
         }
