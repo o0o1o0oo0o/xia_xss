@@ -148,6 +148,8 @@ public class BurpExtender extends AbstractTableModel
             txtMethods, txtReqTypes, txtSkipParams, txtRandomLen, txtMaxParams,
             txtMaxRespKB, txtThreads, txtDelay, txtExcludePaths, txtSkipExts;
     private JButton btnWhitelist;
+    /** 白名单开关的真实状态（不再依赖按钮文字判断） */
+    private boolean whitelistOn;
     private JComboBox<String> cmbMode;
     private JTextArea txtPayload;
     /** XSS 可解析类型：多行展示默认值，可直接编辑 */
@@ -484,6 +486,12 @@ public class BurpExtender extends AbstractTableModel
         fc.weightx = 1.0;
         fc.insets = new Insets(3, 0, 3, 8);
         p.add(typesWrap, fc);
+
+        // 请求类型：请求 Content-Type 也必须命中才测试，留空=不限制
+        txtReqTypes = formField(c.requestTypes,
+                "可选：请求 Content-Type 也必须命中这些类型才测试（逗号分隔，支持 * 通配）；留空=不限制");
+        row = formRow(p, row + 1, "请求类型", txtReqTypes,
+                "可选：请求 Content-Type 也必须命中这些类型才测试（逗号分隔，支持 * 通配）；留空=不限制");
         return p;
     }
 
@@ -493,14 +501,15 @@ public class BurpExtender extends AbstractTableModel
         int row = 0;
 
         txtWhitelist = formField(c.whitelist, "开启后只测试列表内域名。多个用逗号隔开，支持 *.example.com");
-        btnWhitelist = new JButton(c.whitelistOn ? "关闭白名单" : "启动白名单");
+        whitelistOn = c.whitelistOn;
+        btnWhitelist = new JButton(whitelistOn ? "关闭白名单" : "启动白名单");
         btnWhitelist.addActionListener(new ActionListener() {
             @Override
             public void actionPerformed(ActionEvent e) {
-                boolean on = btnWhitelist.getText().equals("启动白名单");
-                btnWhitelist.setText(on ? "关闭白名单" : "启动白名单");
-                txtWhitelist.setEditable(!on);
-                stdout.println(on ? "启动白名单：" + txtWhitelist.getText() : "关闭白名单");
+                whitelistOn = !whitelistOn;
+                btnWhitelist.setText(whitelistOn ? "关闭白名单" : "启动白名单");
+                txtWhitelist.setEditable(!whitelistOn);
+                stdout.println(whitelistOn ? "启动白名单：" + txtWhitelist.getText() : "关闭白名单");
                 syncConfig();
             }
         });
@@ -924,28 +933,33 @@ public class BurpExtender extends AbstractTableModel
         c.encodePayload = chkEncode.isSelected();
         c.appendMode = chkAppend.isSelected();
         c.allowMissingCT = chkMissingCT.isSelected();
-        c.whitelistOn = btnWhitelist.getText().equals("关闭白名单");
+        c.whitelistOn = whitelistOn;
         c.customEnabled = chkCustom.isSelected();
         c.keepProbe = chkKeepProbe.isSelected();
         c.xrayConfirm = chkXrayConfirm.isSelected();
-        c.whitelist = txtWhitelist.getText();
-        c.excludeHosts = txtExcludeHosts.getText();
-        c.allowPorts = txtAllowPorts.getText();
-        c.denyPorts = txtDenyPorts.getText();
-        c.methods = txtMethods.getText();
-        c.responseTypes = txtTypes.getText();
-        c.requestTypes = txtReqTypes.getText();
-        c.skipParams = txtSkipParams.getText();
-        c.excludePaths = txtExcludePaths.getText();
-        c.skipExts = txtSkipExts.getText();
+        c.whitelist = txt(txtWhitelist);
+        c.excludeHosts = txt(txtExcludeHosts);
+        c.allowPorts = txt(txtAllowPorts);
+        c.denyPorts = txt(txtDenyPorts);
+        c.methods = txt(txtMethods);
+        c.responseTypes = txt(txtTypes);
+        c.requestTypes = txt(txtReqTypes);
+        c.skipParams = txt(txtSkipParams);
+        c.excludePaths = txt(txtExcludePaths);
+        c.skipExts = txt(txtSkipExts);
         c.ctMode = cmbMode.getSelectedIndex();
-        c.randomLen = clamp(intVal(txtRandomLen.getText(), 10), 4, 32);
-        c.maxParams = clamp(intVal(txtMaxParams.getText(), 30), 1, 200);
-        c.maxResponseKB = clamp(intVal(txtMaxRespKB.getText(), 512), 16, 8192);
-        c.threads = clamp(intVal(txtThreads.getText(), 4), 1, 16);
-        c.delayMs = clamp(intVal(txtDelay.getText(), 0), 0, 5000);
-        c.payloadText = txtPayload.getText();
+        c.randomLen = clamp(intVal(txt(txtRandomLen), 10), 4, 32);
+        c.maxParams = clamp(intVal(txt(txtMaxParams), 30), 1, 200);
+        c.maxResponseKB = clamp(intVal(txt(txtMaxRespKB), 512), 16, 8192);
+        c.threads = clamp(intVal(txt(txtThreads), 4), 1, 16);
+        c.delayMs = clamp(intVal(txt(txtDelay), 0), 0, 5000);
+        c.payloadText = txt(txtPayload);
         cfg = c;
+    }
+
+    /** 任一文本框尚未创建时不至于让整份配置同步失败 */
+    private static String txt(javax.swing.text.JTextComponent field) {
+        return field == null ? "" : field.getText();
     }
 
     /** 配置 -> UI（重载配置时用） */
@@ -966,9 +980,10 @@ public class BurpExtender extends AbstractTableModel
             chkEncode.setSelected(c.encodePayload);
             chkAppend.setSelected(c.appendMode);
             chkMissingCT.setSelected(c.allowMissingCT);
-            btnWhitelist.setText(c.whitelistOn ? "关闭白名单" : "启动白名单");
+            whitelistOn = c.whitelistOn;
+            btnWhitelist.setText(whitelistOn ? "关闭白名单" : "启动白名单");
             txtWhitelist.setText(c.whitelist);
-            txtWhitelist.setEditable(!c.whitelistOn);
+            txtWhitelist.setEditable(!whitelistOn);
             txtExcludeHosts.setText(c.excludeHosts);
             txtAllowPorts.setText(c.allowPorts);
             txtDenyPorts.setText(c.denyPorts);
@@ -1684,11 +1699,32 @@ public class BurpExtender extends AbstractTableModel
     }
 
     private static boolean hostMatches(String host, String url, String pattern) {
-        if (pattern.indexOf('*') >= 0) {
-            String regex = Pattern.quote(pattern).replace("\\*", ".*");
+        // 含路径/协议的白名单项按 URL 子串匹配；纯域名只匹配主机名，
+        // 避免 URL 的 query 里恰好带了白名单字符串就把其他域名放进来
+        if (pattern.indexOf('/') >= 0 || pattern.indexOf("://") >= 0) {
+            return url.contains(pattern);
+        }
+        if (pattern.indexOf('*') >= 0 || pattern.indexOf('?') >= 0) {
+            String regex = globToRegex(pattern);
             return Pattern.matches(regex, host) || Pattern.matches(regex, url);
         }
-        return host.equals(pattern) || host.endsWith("." + pattern) || url.contains(pattern);
+        return host.equals(pattern) || host.endsWith("." + pattern);
+    }
+
+    /** 把 host 通配（* / ?）转成正则，* 匹配任意字符（含 .），? 匹配单个字符 */
+    private static String globToRegex(String glob) {
+        StringBuilder sb = new StringBuilder("^");
+        for (int i = 0; i < glob.length(); i++) {
+            char ch = glob.charAt(i);
+            if (ch == '*') {
+                sb.append(".*");
+            } else if (ch == '?') {
+                sb.append('.');
+            } else {
+                sb.append(Pattern.quote(String.valueOf(ch)));
+            }
+        }
+        return sb.append('$').toString();
     }
 
     private static boolean portAllowed(int port, Config c) {
