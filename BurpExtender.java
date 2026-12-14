@@ -47,6 +47,7 @@ import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import javax.swing.BorderFactory;
@@ -91,7 +92,7 @@ public class BurpExtender extends AbstractTableModel
         implements IBurpExtender, ITab, IHttpListener, IContextMenuFactory, IMessageEditorController {
 
     private static final String EXT_NAME = "xia XSS";
-    private static final String VERSION = "1.1";
+    private static final String VERSION = "1.2";
     /** 右键 "Send to xia XSS" 的自定义来源标记，与 xia SQL 一样复用 1024 */
     private static final int FORCE_SCAN = 1024;
     private static final String CONFIG_FILE_DEFAULT = "xia_XSS_config.ini";
@@ -114,6 +115,8 @@ public class BurpExtender extends AbstractTableModel
     private static final String DEFAULT_SKIP_EXTS =
             "js,ts,jsx,tsx,mjs,cjs,map,css,woff,woff2,ttf,eot,otf,jpg,jpeg,png,gif,ico,webp,bmp," +
             "mp3,mp4,avi,mov,wmv,pdf,zip,rar,7z,gz,tar,exe,dll,doc,docx,xls,xlsx,ppt,pptx,apk,iso,bin,swf";
+    /** 单次请求最多追加的隐藏参数个数，避免对响应里的噪声变量做爆量测试 */
+    private static final int HIDDEN_PARAM_MAX = 12;
     private static final String DEFAULT_PAYLOAD_TEXT =
             "# 每行一条 XSS 语句，%s 或 {RAND} 会被替换成本次探测的随机字符串\n" +
             "# {V} 代表参数原值；# 开头为注释\n" +
@@ -143,7 +146,8 @@ public class BurpExtender extends AbstractTableModel
     private JLabel lblStat;
 
     private JCheckBox chkEnabled, chkProxy, chkRepeater, chkOther, chkCookie, chkStatic,
-            chkBinary, chkEncode, chkAppend, chkMissingCT, chkCustom, chkKeepProbe, chkXrayConfirm;
+            chkBinary, chkEncode, chkAppend, chkMissingCT, chkCustom, chkKeepProbe, chkXrayConfirm,
+            chkHidden;
     private JTextField txtWhitelist, txtExcludeHosts, txtAllowPorts, txtDenyPorts,
             txtMethods, txtReqTypes, txtSkipParams, txtRandomLen, txtMaxParams,
             txtMaxRespKB, txtThreads, txtDelay, txtExcludePaths, txtSkipExts;
@@ -410,6 +414,7 @@ public class BurpExtender extends AbstractTableModel
         chkAppend = formCheck(checks, "追加模式（保留原值）", c.appendMode);
         chkMissingCT = formCheck(checks, "允许响应缺少 Content-Type", c.allowMissingCT);
         chkXrayConfirm = formCheck(checks, "xray 式上下文确认（自动验证可执行）", c.xrayConfirm);
+        chkHidden = formCheck(checks, "测试隐藏参数（从响应提取）", c.hiddenParams);
 
         JPanel p = group("监控与处理");
         GridBagConstraints gc = new GridBagConstraints();
@@ -728,6 +733,7 @@ public class BurpExtender extends AbstractTableModel
                 c.customEnabled = bool(props, "custom.enabled", c.customEnabled);
                 c.keepProbe = bool(props, "custom.keep.probe", c.keepProbe);
                 c.xrayConfirm = bool(props, "xray.confirm", c.xrayConfirm);
+                c.hiddenParams = bool(props, "hidden.params", c.hiddenParams);
                 c.whitelist = str(props, "whitelist", c.whitelist);
                 c.excludeHosts = str(props, "exclude.hosts", c.excludeHosts);
                 c.allowPorts = str(props, "allow.ports", c.allowPorts);
@@ -769,6 +775,7 @@ public class BurpExtender extends AbstractTableModel
         props.setProperty("custom.enabled", String.valueOf(c.customEnabled));
         props.setProperty("custom.keep.probe", String.valueOf(c.keepProbe));
         props.setProperty("xray.confirm", String.valueOf(c.xrayConfirm));
+        props.setProperty("hidden.params", String.valueOf(c.hiddenParams));
         props.setProperty("whitelist", c.whitelist);
         props.setProperty("exclude.hosts", c.excludeHosts);
         props.setProperty("allow.ports", c.allowPorts);
@@ -842,6 +849,7 @@ public class BurpExtender extends AbstractTableModel
         to.customEnabled = from.customEnabled;
         to.keepProbe = from.keepProbe;
         to.xrayConfirm = from.xrayConfirm;
+        to.hiddenParams = from.hiddenParams;
         to.whitelist = from.whitelist;
         to.excludeHosts = from.excludeHosts;
         to.allowPorts = from.allowPorts;
@@ -937,6 +945,7 @@ public class BurpExtender extends AbstractTableModel
         c.customEnabled = chkCustom.isSelected();
         c.keepProbe = chkKeepProbe.isSelected();
         c.xrayConfirm = chkXrayConfirm.isSelected();
+        c.hiddenParams = chkHidden.isSelected();
         c.whitelist = txt(txtWhitelist);
         c.excludeHosts = txt(txtExcludeHosts);
         c.allowPorts = txt(txtAllowPorts);
@@ -1002,6 +1011,7 @@ public class BurpExtender extends AbstractTableModel
             chkCustom.setSelected(c.customEnabled);
             chkKeepProbe.setSelected(c.keepProbe);
             chkXrayConfirm.setSelected(c.xrayConfirm);
+            chkHidden.setSelected(c.hiddenParams);
             txtPayload.setText(c.payloadText);
             txtPayload.setEditable(c.customEnabled);
         } finally {
@@ -1225,7 +1235,37 @@ public class BurpExtender extends AbstractTableModel
 
         // ---- 取参数 ----
         List<IParameter> all = reqInfo.getParameters();
-        List<IParameter> targets = new ArrayList<IParameter>();
+        // 记录请求里原有参数，后面追加隐藏参数时用于区分
+        TreeSet<String> originalKeys = new TreeSet<String>();
+        TreeSet<String> existingNames = new TreeSet<String>();
+        for (IParameter p : all) {
+            if (p.getName() != null) {
+                originalKeys.add(p.getName() + ":" + p.getType());
+                existingNames.add(p.getName().toLowerCase(Locale.ROOT));
+            }
+        }
+
+        // ---- 隐藏参数：从可执行响应（html/script 等）里提取，追加到 URL/body 后再测试 ----
+        Set<String> hiddenNames = new TreeSet<String>();
+        if (c.hiddenParams && matchesAny(respType, DEFAULT_TYPES)) {
+            for (String name : extractHiddenParamNames(origResp, bodyOffset, existingNames, c.skipParams)) {
+                hiddenNames.add(name);
+                if (hiddenNames.size() >= HIDDEN_PARAM_MAX) {
+                    break;
+                }
+            }
+            if (!hiddenNames.isEmpty()) {
+                byte[] augReq = addHiddenParams(req, reqInfo, new ArrayList<String>(hiddenNames));
+                if (augReq != null) {
+                    req = augReq;
+                    reqInfo = helpers.analyzeRequest(req);
+                    all = reqInfo.getParameters();
+                    stdout.println("发现隐藏参数并追加测试：" + hiddenNames + " | " + urlText);
+                }
+            }
+        }
+
+        List<Target> targets = new ArrayList<Target>();
         TreeSet<String> signatures = new TreeSet<String>();
         for (IParameter p : all) {
             byte type = p.getType();
@@ -1236,13 +1276,18 @@ public class BurpExtender extends AbstractTableModel
             if (name == null || name.length() == 0 || skipParamName(name, c.skipParams)) {
                 continue;
             }
+            boolean hidden = hiddenNames.contains(name);
+            // 追加后重新解析会带出全部参数，这里只保留原有参数 + 隐藏参数
+            if (!hidden && !originalKeys.contains(name + ":" + type)) {
+                continue;
+            }
             // 参数值偏移必须可用来做精确替换
             int s = p.getValueStart();
             int e = p.getValueEnd();
             if (s < 0 || e < s || e > req.length) {
                 continue;
             }
-            targets.add(p);
+            targets.add(new Target(p, hidden));
             signatures.add(name + ":" + type);
             if (targets.size() >= c.maxParams) {
                 break;
@@ -1277,14 +1322,16 @@ public class BurpExtender extends AbstractTableModel
         // ---- 逐参数 / 逐 payload 探测 ----
         boolean anyHit = false;
         int hitCount = 0;
-        for (IParameter p : targets) {
+        for (Target target : targets) {
             // 总开关实时生效：关闭后不再发起新的探测请求
             if (!cfg.enabled) {
                 entry.state = "stopped";
                 break;
             }
+            IParameter p = target.param;
             String paramName = p.getName();
             byte type = p.getType();
+            String location = target.hidden ? "隐藏参数" : locationName(type);
             String originalValue = new String(req, p.getValueStart(),
                     p.getValueEnd() - p.getValueStart(), StandardCharsets.ISO_8859_1);
             List<Payload> payloads = buildPayloads(c, originalValue);
@@ -1378,7 +1425,7 @@ public class BurpExtender extends AbstractTableModel
                 }
 
                 ProbeEntry pe = new ProbeEntry(seq.getAndIncrement(), group, paramName,
-                        locationName(type), pl.text, pl.token, hit, context, status, cost,
+                        location, pl.text, pl.token, hit, context, status, cost,
                         error, attack == null ? null : new Snapshot(attack));
                 probes.add(pe);
                 refreshTables();
@@ -1447,6 +1494,190 @@ public class BurpExtender extends AbstractTableModel
             list.add(new Payload(t, t));
         }
         return list;
+    }
+
+    // ------------------------------------------------------------------
+    // 隐藏参数：从 HTML/JS 响应里提取参数名，追加到 URL/body 后用随机串测试
+    // ------------------------------------------------------------------
+
+    private static final Pattern HIDDEN_INPUT_TAG = Pattern.compile("(?is)<input\\b[^>]*>");
+    private static final Pattern HIDDEN_JS_VAR =
+            Pattern.compile("(?m)\\b(?:var|let|const)\\s+([A-Za-z_$][A-Za-z0-9_$]*)\\s*=");
+
+    /**
+     * 从响应体提取隐藏参数名：
+     *   1. &lt;input type="hidden" name="..."&gt;
+     *   2. JS 里的 var / let / const 声明
+     * 过滤掉请求里已有的同名参数、跳过参数名（token/csrf 等）和非法标识符。
+     */
+    private List<String> extractHiddenParamNames(byte[] resp, int bodyOffset,
+                                                 Set<String> existingNames, String skipParams) {
+        List<String> out = new ArrayList<String>();
+        if (bodyOffset < 0 || bodyOffset >= resp.length) {
+            return out;
+        }
+        String body = new String(resp, bodyOffset, resp.length - bodyOffset,
+                StandardCharsets.ISO_8859_1);
+        Set<String> picked = new TreeSet<String>();
+        Matcher mi = HIDDEN_INPUT_TAG.matcher(body);
+        while (mi.find() && picked.size() < HIDDEN_PARAM_MAX) {
+            String tag = mi.group();
+            String type = attrValue(tag, "type");
+            if (type == null || !"hidden".equalsIgnoreCase(type.trim())) {
+                continue;
+            }
+            addHiddenName(picked, attrValue(tag, "name"), existingNames, skipParams);
+        }
+        Matcher mv = HIDDEN_JS_VAR.matcher(body);
+        while (mv.find() && picked.size() < HIDDEN_PARAM_MAX) {
+            addHiddenName(picked, mv.group(1), existingNames, skipParams);
+        }
+        out.addAll(picked);
+        return out;
+    }
+
+    private static void addHiddenName(Set<String> out, String raw,
+                                      Set<String> existingNames, String skipParams) {
+        if (raw == null) {
+            return;
+        }
+        String name = raw.trim();
+        if (name.length() == 0 || name.length() > 64
+                || !name.matches("[A-Za-z_$][A-Za-z0-9_$\\-.]*")) {
+            return;
+        }
+        if (existingNames.contains(name.toLowerCase(Locale.ROOT)) || skipParamName(name, skipParams)) {
+            return;
+        }
+        out.add(name);
+    }
+
+    /** 取 HTML 标签里的属性值，支持双引号 / 单引号 / 裸值 */
+    private static String attrValue(String tag, String attr) {
+        Matcher m = Pattern.compile("(?i)\\b" + Pattern.quote(attr)
+                        + "\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>\"'=]+))")
+                .matcher(tag);
+        if (!m.find()) {
+            return null;
+        }
+        return m.group(1) != null ? m.group(1) : (m.group(2) != null ? m.group(2) : m.group(3));
+    }
+
+    /**
+     * 把隐藏参数以空值追加进请求：JSON 对象 / XML 根节点 / form body 末尾 / URL query。
+     * 追加位置都在所有原有参数之后，原有参数的偏移不受影响。
+     * 返回 null 表示无法安全追加（如 JSON 数组），此时跳过隐藏参数功能。
+     */
+    private byte[] addHiddenParams(byte[] req, IRequestInfo info, List<String> names) {
+        if (names.isEmpty()) {
+            return null;
+        }
+        StringBuilder q = new StringBuilder();
+        for (String n : names) {
+            if (q.length() > 0) {
+                q.append('&');
+            }
+            q.append(formEncode(n)).append('=');
+        }
+        int bodyOff = info.getBodyOffset();
+        boolean hasBody = bodyOff > 0 && bodyOff < req.length;
+        String ct = headerValue(info.getHeaders(), "content-type").toLowerCase(Locale.ROOT);
+
+        if (hasBody && ct.contains("json")) {
+            byte[] out = appendJsonParams(req, bodyOff, names);
+            return out == null ? null : fixContentLength(out);
+        }
+        if (hasBody && ct.contains("xml") && !ct.contains("xhtml")) {
+            byte[] out = appendXmlParams(req, bodyOff, names);
+            return out == null ? null : fixContentLength(out);
+        }
+        if (hasBody && ct.contains("application/x-www-form-urlencoded")) {
+            byte[] add = ("&" + q).getBytes(StandardCharsets.US_ASCII);
+            byte[] out = new byte[req.length + add.length];
+            System.arraycopy(req, 0, out, 0, req.length);
+            System.arraycopy(add, 0, out, req.length, add.length);
+            return fixContentLength(out);
+        }
+        return appendToUrl(req, q.toString());
+    }
+
+    /** 在 JSON 对象末尾（'}' 前）插入 "name":"" ；数组或非对象返回 null */
+    private static byte[] appendJsonParams(byte[] req, int bodyOff, List<String> names) {
+        int end = req.length;
+        while (end > bodyOff) {
+            byte b = req[end - 1];
+            if (b == '\r' || b == '\n' || b == ' ' || b == '\t') {
+                end--;
+            } else {
+                break;
+            }
+        }
+        if (end <= bodyOff || req[end - 1] != '}') {
+            return null;
+        }
+        int brace = end - 1;
+        // bodyOff 指向 '{'，从它后面开始跳过空白，判断对象是否为空
+        int p = bodyOff + 1;
+        while (p < brace && (req[p] == ' ' || req[p] == '\r' || req[p] == '\n' || req[p] == '\t')) {
+            p++;
+        }
+        boolean empty = (p == brace);
+        StringBuilder add = new StringBuilder();
+        for (String n : names) {
+            add.append(add.length() == 0 && empty ? "" : ",")
+                    .append('"').append(jsonEscape(n)).append("\":\"\"");
+        }
+        byte[] addB = add.toString().getBytes(StandardCharsets.UTF_8);
+        byte[] out = new byte[req.length + addB.length];
+        System.arraycopy(req, 0, out, 0, brace);
+        System.arraycopy(addB, 0, out, brace, addB.length);
+        System.arraycopy(req, brace, out, brace + addB.length, req.length - brace);
+        return out;
+    }
+
+    /** 在 XML 根节点闭合前插入 <name></name> ；找不到闭合标签返回 null */
+    private static byte[] appendXmlParams(byte[] req, int bodyOff, List<String> names) {
+        String body = new String(req, bodyOff, req.length - bodyOff, StandardCharsets.ISO_8859_1);
+        int idx = body.lastIndexOf("</");
+        if (idx < 0) {
+            return null;
+        }
+        StringBuilder add = new StringBuilder();
+        for (String n : names) {
+            add.append('<').append(n).append("></").append(n).append('>');
+        }
+        byte[] addB = add.toString().getBytes(StandardCharsets.UTF_8);
+        int pos = bodyOff + idx;
+        byte[] out = new byte[req.length + addB.length];
+        System.arraycopy(req, 0, out, 0, pos);
+        System.arraycopy(addB, 0, out, pos, addB.length);
+        System.arraycopy(req, pos, out, pos + addB.length, req.length - pos);
+        return out;
+    }
+
+    /** 在请求行 URL 上追加 query（没有 ? 时加 ?，否则加 &） */
+    private static byte[] appendToUrl(byte[] req, String query) {
+        int lineEnd = req.length;
+        for (int i = 0; i < req.length - 1; i++) {
+            if (req[i] == '\r' && req[i + 1] == '\n') {
+                lineEnd = i;
+                break;
+            }
+        }
+        String line = new String(req, 0, lineEnd, StandardCharsets.ISO_8859_1);
+        // 请求行 = METHOD SP URL SP HTTP/x.y，query 要接在 URL 末尾、HTTP 版本之前
+        int urlEnd = line.lastIndexOf(' ');
+        if (urlEnd <= 0) {
+            urlEnd = lineEnd;
+        }
+        String url = line.substring(0, urlEnd);
+        byte[] addB = ((url.indexOf('?') >= 0 ? "&" : "?") + query)
+                .getBytes(StandardCharsets.ISO_8859_1);
+        byte[] out = new byte[req.length + addB.length];
+        System.arraycopy(req, 0, out, 0, urlEnd);
+        System.arraycopy(addB, 0, out, urlEnd, addB.length);
+        System.arraycopy(req, urlEnd, out, urlEnd + addB.length, req.length - urlEnd);
+        return out;
     }
 
     /** 纯随机小写字母+数字，不带任何可读前缀，避免影响回显判断 */
@@ -2853,6 +3084,8 @@ public class BurpExtender extends AbstractTableModel
         boolean keepProbe = true;
         /** xray 式上下文分级确认：marker 反射后按上下文逐级验证可执行性 */
         boolean xrayConfirm = true;
+        /** 从 HTML/JS 响应里提取隐藏参数，追加到 URL/body 后一并用随机串测试 */
+        boolean hiddenParams = true;
         String whitelist = "";
         /** 默认排除教育、政府等敏感单位域名，避免误测 */
         String excludeHosts = "edu.cn,gov.cn";
@@ -2884,6 +3117,17 @@ public class BurpExtender extends AbstractTableModel
         Payload(String text, String token) {
             this.text = text;
             this.token = token;
+        }
+    }
+
+    /** 待测试参数：param 为请求解析出的参数，hidden 标记它来自响应里的隐藏参数提取 */
+    private static class Target {
+        final IParameter param;
+        final boolean hidden;
+
+        Target(IParameter param, boolean hidden) {
+            this.param = param;
+            this.hidden = hidden;
         }
     }
 
