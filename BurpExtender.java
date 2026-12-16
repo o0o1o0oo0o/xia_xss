@@ -2857,6 +2857,9 @@ public class BurpExtender extends AbstractTableModel
     }
 
     private class DetailTable extends JTable {
+        /** 搜索词延迟补设：首次显示后编辑器内部可能异步刷新内容并清掉搜索，稍后再设一次 */
+        private javax.swing.Timer searchRetry;
+
         DetailTable(TableModel model) {
             super(model);
         }
@@ -2877,12 +2880,31 @@ public class BurpExtender extends AbstractTableModel
                         // 随机字符自动填入下方请求/响应包自带的搜索框，直接高亮定位
                         setViewerSearch(true, e.token);
                         setViewerSearch(false, e.token);
+                        scheduleSearchRetry(e);
                     }
                     //点击即复制随机字符：需要跨到 HTTP history 搜索时可直接粘贴
                     copyToClipboard(e.token);
                 }
             }
             super.changeSelection(row, col, toggle, extend);
+        }
+
+        /** 250ms 后若仍停留在该行，再设一次搜索词（首次显示时编辑器可能还没加载完消息） */
+        private void scheduleSearchRetry(final ProbeEntry e) {
+            if (searchRetry != null) {
+                searchRetry.stop();
+            }
+            searchRetry = new javax.swing.Timer(250, new ActionListener() {
+                @Override
+                public void actionPerformed(ActionEvent ev) {
+                    if (lastShownProbe == e) {
+                        setViewerSearch(true, e.token);
+                        setViewerSearch(false, e.token);
+                    }
+                }
+            });
+            searchRetry.setRepeats(false);
+            searchRetry.start();
         }
     }
 
@@ -2988,8 +3010,10 @@ public class BurpExtender extends AbstractTableModel
             Object editor = isRequest ? mReqEditor : mRespEditor;
             if (editor != null) {
                 try {
-                    editor.getClass().getMethod("setSearchExpression", String.class)
-                            .invoke(editor, expression);
+                    Method m = editor.getClass().getMethod("setSearchExpression", String.class);
+                    // 先清空再写入，避免重复设置时搜索词被追加成两遍
+                    m.invoke(editor, "");
+                    m.invoke(editor, expression);
                     return;
                 } catch (Throwable t) {
                     // 回退旧方案
@@ -3506,6 +3530,62 @@ public class BurpExtender extends AbstractTableModel
         @Override
         public void setHttpService(IHttpService httpService) {
             this.service = httpService;
+        }
+
+        public String getHost() {
+            return service == null ? null : service.getHost();
+        }
+
+        public int getPort() {
+            return service == null ? 0 : service.getPort();
+        }
+
+        public String getProtocol() {
+            return service == null ? null : service.getProtocol();
+        }
+
+        public void setHost(String host) {
+            // 快照只读，忽略修改
+        }
+
+        public void setPort(int port) {
+            // 快照只读，忽略修改
+        }
+
+        public void setProtocol(String protocol) {
+            // 快照只读，忽略修改
+        }
+
+        public URL getUrl() {
+            if (service == null) {
+                return null;
+            }
+            try {
+                return new URL(service.getProtocol(), service.getHost(), service.getPort(), "/");
+            } catch (Exception ex) {
+                return null;
+            }
+        }
+
+        public short getStatusCode() {
+            if (response == null || response.length == 0) {
+                return 0;
+            }
+            String line = new String(response, 0, Math.min(response.length, 64),
+                    StandardCharsets.ISO_8859_1);
+            int nl = line.indexOf('\r');
+            if (nl >= 0) {
+                line = line.substring(0, nl);
+            }
+            String[] parts = line.split(" ");
+            if (parts.length >= 2) {
+                try {
+                    return Short.parseShort(parts[1].trim());
+                } catch (NumberFormatException ignored) {
+                    // 非标准状态行
+                }
+            }
+            return 0;
         }
     }
 }
